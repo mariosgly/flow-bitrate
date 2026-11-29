@@ -7,7 +7,7 @@ from torch import nn
 from .cyfm_unet import SinusoidalPositionEmbeddings
 
 
-def reduced_ncsnpp(channels):
+def real_ncsnpp(channels, *, reduced=True):
     from flowdec.backbones.ncsnpp import NCSNpp
     import yaml
 
@@ -25,7 +25,9 @@ def reduced_ncsnpp(channels):
 
     config = yaml.safe_load((UPSTREAM / "config/model/backbone/ncsnpp_final_no_attn.yaml").read_text())
     config.pop("_target_")
-    config.update(nf=32, ch_mult=[4, 5, 5, 3], num_channels=channels)
+    config["num_channels"] = channels
+    if reduced:
+        config.update(nf=32, ch_mult=[4, 5, 5, 3])
     return RealNCSNpp(**config)
 
 

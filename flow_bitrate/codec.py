@@ -135,12 +135,12 @@ class FlowCodec(nn.Module):
         return self._decode_block(quantized, samples), quantized
 
     @torch.no_grad()
-    def coarse_at_rates(self, codes, rate):
+    def coarse_at_rates(self, codes, rate, samples=BLOCK_SAMPLES):
         # Different RVQ depth per batch item; the NDAC decoder still runs once.
         candidates = torch.stack([self.ndac.quantizer.from_codes(codes[:, :k])[0] for k in CODEBOOKS], 1)
         batch, _, channels, frames = candidates.shape
         quantized = candidates.gather(1, rate[:, None, None, None].expand(batch, 1, channels, frames)).squeeze(1)
-        return self._decode_block(quantized)
+        return self._decode_block(quantized, samples)
 
     def preprocess(self, coarse, original=None):
         # Complex STFTs [B, 1, 768, frames], padded to a multiple of 64 frames.

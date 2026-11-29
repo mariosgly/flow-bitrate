@@ -138,13 +138,14 @@ class JamendoCrops(AudioCrops):
 
 
 class TrackSampler(Sampler):
-    """Shard a permutation exactly once. Empty slots align the final DDP update."""
+    """Shard track passes, aligning epoch boundaries with optimizer updates."""
 
-    def __init__(self, dataset, rank, world_size, window_size=1):
+    def __init__(self, dataset, rank, world_size, window_size=1, *, full_batches=False):
         self.dataset = dataset
         self.rank = rank
         self.world_size = world_size
         self.window_size = window_size
+        self.full_batches = full_batches
         self.epoch = 0
         self.skip = 0
 
@@ -159,13 +160,24 @@ class TrackSampler(Sampler):
     def __iter__(self):
         epoch = self.epoch
         size = len(self.dataset)
+        total = len(self) * self.world_size
+        offset = self.skip * self.world_size + self.rank
+        self.skip = 0
+        if self.full_batches:
+            # Continue into the next track pass to fill a complete optimizer update.
+            track_pass, start = divmod(epoch * total, size)
+            keys = []
+            while len(keys) < total:
+                order = jamendo_track_order(size, self.dataset.seed, track_pass).tolist()
+                keys.extend((index, track_pass) for index in order[start:start + total - len(keys)])
+                track_pass += 1
+                start = 0
+            return iter(keys[offset::self.world_size])
         if self.dataset.training:
             indices = jamendo_track_order(size, self.dataset.seed, epoch).tolist()
         else:
             indices = list(range(size))
-        indices.extend([-1] * (len(self) * self.world_size - size))
-        offset = self.skip * self.world_size + self.rank
-        self.skip = 0
+        indices.extend([-1] * (total - size))
         return ((index, epoch) for index in indices[offset::self.world_size])
 
 
@@ -312,7 +324,10 @@ def main():
     parser.add_argument("--name")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--ablation", type=int, choices=ARMS, metavar="ARM")
-    parser.add_argument("--campaign", help="Stable ablation directory suffix for automatic resume")
+    parser.add_argument("--flowdec-final", choices=("cartesian", "cylindrical-disk"),
+                        help="Full-width FlowDec-75m training on Jamendo with effective batch 64")
+    parser.add_argument("--target-updates", type=int, help="FlowDec final run cap (default: 800000)")
+    parser.add_argument("--campaign", help="Stable run directory suffix for automatic resume")
     parser.add_argument("--target-crops", type=int, help="Total scheduled crop slots for an ablation arm")
     parser.add_argument("--allocation-hours", type=float, help="Time limit for this submission before the checkpoint margin")
     parser.add_argument("--train-cache", type=Path, help="Ready six-codebook Jamendo crop cache")
@@ -326,8 +341,43 @@ def main():
         parser.error("--allocation-hours must be positive and finite")
     jamendo = config.get("dataset") == "jamendo"
     recipe = ARMS.get(args.ablation)
+    final_recipe = args.flowdec_final
+    if args.target_updates is not None and not final_recipe:
+        parser.error("--target-updates requires --flowdec-final")
+    if args.campaign is not None and (
+        not args.campaign or args.resume or args.name or Path(args.campaign).name != args.campaign
+        or args.campaign in {".", ".."}
+    ):
+        parser.error("--campaign needs a directory suffix and manages the name and checkpoint automatically")
     target_updates = None
-    if recipe:
+    if final_recipe:
+        if not jamendo or args.devices != 4 or args.nodes != 1 or args.smoke:
+            parser.error("--flowdec-final requires the Jamendo config and four GPUs on one node")
+        if not args.campaign:
+            parser.error("--flowdec-final requires a stable --campaign for resuming")
+        if (any(value is not None for value in (
+                args.ablation, args.geometry, args.backbone, args.flowdec_match, args.ema,
+                args.train_cache, args.target_crops, args.noise_calibration,
+        )) or args.phase_loss != "unit"):
+            parser.error("--flowdec-final supplies its own backbone, objective, noise and online codec settings")
+        args.batch_size = 16 if args.batch_size is None else args.batch_size
+        if args.batch_size not in {1, 2, 4, 8, 16}:
+            parser.error("Use 1, 2, 4, 8 or 16 crops per GPU to keep the effective batch at 64")
+        accumulate = 16 // args.batch_size
+        if args.accumulate is not None and args.accumulate != accumulate:
+            parser.error(f"Use --accumulate {accumulate} with --batch-size {args.batch_size}")
+        args.accumulate = accumulate
+        target_updates = 800_000 if args.target_updates is None else args.target_updates
+        if target_updates < 1:
+            parser.error("--target-updates must be positive")
+        args.name = f"jamendo-flowdec-{final_recipe}-ema-k6-seed{args.seed}"
+        args.geometry = "cartesian"
+        args.backbone = "flowdec"
+        if final_recipe == "cylindrical-disk":
+            args.geometry, args.phase_loss, args.backbone = "cylindrical", "disk", "cyfm"
+        config.update(architecture="ncsnpp-full", optimizer_recipe="flowdec", precision="32-true",
+                      ema=True, ema_decay=0.999, effective_batch=64, flowdec_multirate=True)
+    elif recipe:
         long_run = recipe.schedule == "wsd-long"
         world_size = args.devices * args.nodes
         if not jamendo or world_size != (4 if long_run else 2) or args.smoke:
@@ -336,9 +386,6 @@ def main():
                                                 args.batch_size, args.accumulate))
                 or args.phase_loss != "unit"):
             parser.error("The ablation arm supplies geometry, phase loss, optimizer, EMA and batching")
-        if args.campaign and (args.resume or args.name or Path(args.campaign).name != args.campaign
-                              or args.campaign in {".", ".."}):
-            parser.error("--campaign needs a directory suffix and manages the name and checkpoint automatically")
         default_crops = LONG_FIRST_CROPS if long_run else FIRST_CROPS
         crops = default_crops if args.target_crops is None else args.target_crops
         if crops <= 0 or crops % 32_000:
@@ -361,9 +408,10 @@ def main():
                 parser.error("This arm needs --noise-calibration or a calibrated --train-cache")
             config["noise_calibration"] = json.loads(calibration.read_text())
     elif args.geometry is None:
-        parser.error("Specify --geometry or --ablation")
+        parser.error("Specify --geometry, --ablation or --flowdec-final")
     elif any(value is not None for value in (args.campaign, args.target_crops, args.noise_calibration)):
-        parser.error("--campaign, --target-crops and --noise-calibration require --ablation")
+        parser.error("--campaign requires --ablation or --flowdec-final; "
+                     "--target-crops and --noise-calibration require --ablation")
     if args.geometry == "disk":
         args.geometry = "cartesian"
     if args.phase_loss != "unit" and (not jamendo or args.geometry != "cylindrical"):
@@ -520,7 +568,7 @@ def main():
         raise FileExistsError("This run directory already has a checkpoint; use --resume or a fresh submission")
     if resume is not None and not resume.is_file():
         raise FileNotFoundError(resume)
-    if recipe and resume:
+    if (recipe or final_recipe) and resume:
         checkpoint = torch.load(resume, map_location="cpu", weights_only=False, mmap=True)
         model.on_load_checkpoint(checkpoint)
         saved_step = checkpoint["global_step"]
@@ -563,10 +611,11 @@ def main():
     if jamendo:
         world_size = args.devices * args.nodes
         accumulate = config["accumulate"]
-        window_size = config["batch_size"] * accumulate if accumulate > 1 else 1
+        window_size = config["batch_size"] * accumulate if final_recipe or accumulate > 1 else 1
         loaders = [
             TrackDataLoader(train, batch_size=config["batch_size"],
-                            sampler=TrackSampler(train, rank, world_size, window_size),
+                            sampler=TrackSampler(train, rank, world_size, window_size,
+                                                 full_batches=bool(final_recipe)),
                             **loader_options),
             DataLoader(valid, batch_size=1, sampler=TrackSampler(valid, rank, world_size), **loader_options),
         ]
@@ -610,10 +659,11 @@ def main():
             print(f"{int(deadline - time.time())} seconds remain before the wall-time margin; "
                   f"{budget}, no automatic requeue.", flush=True)
     trainer.fit(model, *loaders, ckpt_path=str(resume) if resume else None)
-    if recipe and trainer.is_global_zero:
+    if (recipe or final_recipe) and trainer.is_global_zero:
         progress = {
             "global_step": trainer.global_step, "target_updates": max_steps,
-            "real_crops": real_crops(len(train), effective_batch, trainer.global_step),
+            "real_crops": (effective_batch * trainer.global_step if final_recipe
+                           else real_crops(len(train), effective_batch, trainer.global_step)),
             "target_reached": trainer.global_step >= max_steps,
             "fit_seconds": model.fit_seconds + (time.monotonic() - model.started if model.started else 0),
         }

@@ -1,0 +1,318 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.66in,top=0.60in,bottom=0.63in]{geometry}
+\usepackage{amsmath,booktabs,array}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\definecolor{heading}{HTML}{152B3B}
+\definecolor{muted}{HTML}{465661}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.10}
+\raggedbottom
+\newcommand{\pagetitle}[1]{\vspace*{0.06in}{\LARGE\bfseries\color{heading}#1\par}\vspace{0.07in}}
+\newcommand{\subhead}[1]{\vspace{4pt}{\large\bfseries\color{heading}#1\par}\vspace{1pt}}
+\newcommand{\note}[1]{\par{\small\color{muted}#1\par}}
+\newcommand{\scores}{FAD\,$\downarrow$ & SI-SDR\,$\uparrow$ & fwSSNR\,$\uparrow$ & logSpec\,$\downarrow$}
+\newcommand{\nfelabels}{FAD & SDR & fwS & Spec}
+\begin{document}
+
+\pagetitle{Jamendo postfilter experiments}
+{\large Flow matching at 4.5 kbps}\par
+\note{Experiment record \enspace $\cdot$ \enspace 29 November 2026}
+
+\textbf{Question.} Can a flow postfilter make 4.5 kbps NDAC sound cleaner while preserving the details of the original recording? We changed the flow geometry, loss, starting noise, and network. Released FlowDec gave the lowest Jamendo-test FAD. The original Cartesian model led among our scratch-trained models. At matched 768k crops, A12 gave the best spectral scores and was the informal listening favorite. The strongest blend so far is the earlier A12 checkpoint at 50\% strength.
+
+\subhead{Data and scoring}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Jamendo split & Tracks & Artists & Source hours \\
+\midrule
+Train & 43,459 & 2,856 & 2,996.78 \\
+Validation & 6,158 & 357 & 369.15 \\
+Test & 5,555 & 357 & 375.92 \\
+\bottomrule
+\end{tabular}
+
+Seed-0 hash split by artist ID. The deployed audit found zero cross-split artist IDs, track IDs, or exact decoded-audio hashes. The split was assigned without genre tags. Hip-hop is 3.92\% of training tracks and 9.60\% of validation tracks, despite similar shares of tagged artists. About 96\% of the training tracks are natively 44.1 kHz, then resampled to 48 kHz.
+
+Frozen NDAC-75 supplies six codebooks. In the score tables, an update is one optimizer step after accumulation. Effective batch equals GPUs \(\times\) crops per GPU \(\times\) accumulation. The NDAC rows have no postfilter training budget. Training uses two-second mono excerpts, one sampled per track visit. Scores use ten-second clips. NFE counts network calls: NFE 6 is three midpoint steps. Postfilter scores use noise seeds 2 and 3. Paired metrics average seeds within each track and then average tracks. FAD is measured per seed against the clean cohort and averaged across seeds.
+
+{\small
+\begin{tabular}{@{}p{0.21\linewidth}p{0.76\linewidth}@{}}
+\toprule
+Metric & Meaning \\
+\midrule
+FAD $\times 100$ $\downarrow$ & Fr\'echet distance between clean and reconstructed LAION CLAP audio embeddings. A cohort-level score. \\
+SI-SDR $\uparrow$ & Waveform distortion in dB after allowing one global gain. \\
+fwSSNR $\uparrow$ & Frequency-weighted segmental signal-to-noise ratio in dB. \\
+logSpecMSE $\downarrow$ & Mean squared difference of log-power spectra. Hann window 32 ms, hop 8 ms. \\
+\bottomrule
+\end{tabular}
+}
+\note{FAD values depend on the cohort. Compare rows within a table. W\&B \texttt{val/spectral} is a different metric, a multiresolution log-magnitude absolute error.}
+
+\subhead{Paths and objectives}
+The model sees the coarse condition \(y\) and starts at \(z_0=y+\sigma_f\epsilon\) in the compressed complex STFT. The transform uses a 1534-sample Hann window, hop 384, \(\alpha=0.3\), and \(\beta=0.33\) from the released config. The target \(z_1\) is the clean feature.
+
+{\small
+\begin{tabular}{@{}p{0.22\linewidth}p{0.75\linewidth}@{}}
+\toprule
+Name & Path and velocity error \\
+\midrule
+Cartesian / disk & Straight chord in the complex plane. Squared error on real and imaginary velocity. \\
+Cylindrical & Linear magnitude and shortest phase arc. Squared magnitude and phase velocity errors. \\
+Cylindrical + disk loss & Same arc, with phase velocity error weighted by the squared current magnitude \(A_t^2\). \\
+Cylindrical + weighted loss & Same arc, with phase error weighted by \(q/\bar q\), where \(q=0.05+0.95A_t^2/(A_t^2+\tau_f^2)\) and \(\tau_f=\sigma_f\). \\
+Warped disk & Path bends around zero as magnitude increases. Angular scale is \(\tau_f A/\sqrt{\tau_f^2+A^2}\). Cartesian velocity error. \\
+\bottomrule
+\end{tabular}
+}
+\note{The disk loss tests whether phase should matter less in quiet bins. The warped disk changes the path itself. Cylindrical models take current and coarse \([A,\cos\theta,\sin\theta]\) and predict magnitude and phase velocity. Cartesian models take real and imaginary channels for both inputs.}
+
+\newpage
+\pagetitle{Full Jamendo test scores}
+All rows below use the same 5,555 Jamendo test tracks, 4.5 kbps, and NFE 6 for postfilters. Updates come from the frozen checkpoint scored in each row. Batch means effective global batch.
+
+{\small
+\begin{tabular}{@{}llp{0.23\linewidth}rrrrrr@{}}
+\toprule
+Params & Backbone & Path / loss & Updates & Batch & \scores \\
+\midrule
+--- & NDAC-75 & Codec baseline & --- & --- & 59.10 & \textbf{7.43} & \textbf{15.38} & 137.02 \\
+--- & FlowDec-75m & Released EMA, Cartesian & 800,000 & 64 & \textbf{3.59} & 6.08 & 13.42 & 226.15 \\
+8.17M & A12, CyFM & Cylindrical + disk, raw sigma & 12,000 & 64 & 17.31 & 5.58 & 12.63 & \textbf{128.98} \\
+23.70M & NCSN++ & Cartesian, scratch-trained & 2,000 & 64 & 24.37 & 4.68 & 11.38 & 166.65 \\
+23.70M & CyFM large & Cartesian & 12,117 & 64 & 11.38 & 5.22 & 12.57 & 136.02 \\
+23.70M & CyFM large & Warped disk & 12,089 & 64 & 13.02 & 4.95 & 12.59 & 135.84 \\
+23.71M & CyFM large & Cylindrical & 12,051 & 64 & 16.37 & 5.14 & 12.44 & 135.68 \\
+23.71M & CyFM large & Cylindrical + disk loss & 20,000 & 64 & 16.03 & 5.40 & 12.57 & 146.25 \\
+23.71M & CyFM large & Cylindrical + weighted loss & 12,082 & 64 & 16.48 & 5.11 & 12.44 & 137.99 \\
+$\sim$3.63M & CyFM small & Warped disk & 16,000 & 64 & 14.31 & 4.93 & 12.47 & 138.61 \\
+$\sim$3.63M & CyFM small & Cylindrical, no EMA & 8,000 & 64 & 19.24 & 4.65 & 12.11 & 146.36 \\
+$\sim$3.63M & CyFM small & Cylindrical + disk loss & 16,000 & 64 & 16.72 & 5.39 & 12.60 & 135.90 \\
+$\sim$3.63M & CyFM small & Cylindrical + weighted loss & 11,000 & 64 & 19.58 & 4.96 & 12.20 & 141.76 \\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Released versus local.} Released FlowDec (\texttt{604116caf2cb}, 800k updates) leads A12 (\texttt{fefc9a0ac45a}, 12k updates) on FAD, SI-SDR, and fwSSNR. A12 has much lower spectral error, 128.98 versus 226.15, and improves on NDAC's 137.02. The scratch NCSN++ score came from the 2,000-update \texttt{best.ckpt}. That run's newer checkpoint reached 10,043 updates.
+
+\textbf{Geometry readout.} Large Cartesian had the best FAD among the local runs. Small disk loss was within 0.01 dB SI-SDR of large disk loss, with lower spectral error and about one-sixth the parameters. That motivated the cylindrical disk-loss screen.
+
+\subhead{How the backbones differ}
+\begin{tabular}{@{}p{0.21\linewidth}p{0.76\linewidth}@{}}
+\toprule
+Backbone & Implementation \\
+\midrule
+CyFM U-Net & Two downsampling stages, widths \(w,2w,4w\), time-conditioned residual convolution blocks, GroupNorm, and skip connections. \(w=64,96,160\) for small, medium, and large. First-round baseline sizes were 3.64M, 8.17M, and 22.68M. The original large matched run used a wider time embedding (910) to reach 23.7M. \\
+FlowDec NCSN++ & Upstream no-attention model, base width 64 and channel multipliers \(4,4,4,2\). The original local score used scratch training. A21 uses a reduced polar version, base width 32 and multipliers \(4,5,5,3\). \\
+Band models & 32 bands of \(16\times12\), \(8\times24\), and \(8\times48\) STFT bins. Width 256, five mixer blocks, and eight-head cross-band attention. Temporal mixing uses dilated depthwise convolutions or shifted local attention with 128-frame windows. A20/A29 have 5.67M parameters. \\
+\bottomrule
+\end{tabular}
+
+\subhead{The matching FlowDec paper rows}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Paper, 4.5 kbps & Updates & Batch & \scores \\
+\midrule
+NDAC-75 & --- & --- & 41.01 & 5.05 & 14.41 & 78.36 \\
+FlowDec-75m, NFE 6 & 800,000 & 64 & 3.01 & 3.57 & 12.95 & 99.02 \\
+\bottomrule
+\end{tabular}
+
+\note{The paper's test set has 3,000 speech, music, and sound clips. Its demo headline FAD of 1.62 is for 7.5 kbps. The demo also includes 4.5 kbps audio. The 4.5 kbps direction is similar to ours: a large FAD gain with a drop in waveform fidelity relative to NDAC. The same released recipe gives FAD 3.59 on Jamendo, while its logSpecMSE rises from 99.02 to 226.15 across the two cohorts. See \href{https://arxiv.org/html/2503.01485v1}{FlowDec, Table 8 and \S4} and the \href{https://sp-uhh.github.io/FlowDec/}{official demos}.}
+
+\newpage
+\pagetitle{First screen at 192k crops}
+All 24 arms, scored on the same 512 validation tracks from 357 artists. Default recipe is medium cylindrical + disk loss, original FlowDec frequency-dependent \(\sigma\), AdamW at peak \(2\times10^{-4}\), EMA 0.999, and batch 64. This is 3,000 updates, or 1,500 for A24 at batch 128. FAD is scaled by 100 in every group.
+
+{\footnotesize\setlength{\tabcolsep}{1.6pt}\renewcommand{\arraystretch}{1.31}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrl*{12}{r}@{}}
+\toprule
+& & & \multicolumn{4}{c}{NFE 6} & \multicolumn{4}{c}{NFE 12} & \multicolumn{4}{c}{NFE 24}\\
+\cmidrule(lr){4-7}\cmidrule(lr){8-11}\cmidrule(lr){12-15}
+ID & Updates / \(B\) & Change from default & \nfelabels & \nfelabels & \nfelabels\\
+\midrule
+-- & --- & NDAC-75 & 60.85 & 7.25 & 15.35 & 140.49 & \multicolumn{8}{c}{same NDAC output at all budgets} \\
+01 & 3,000/64 & Small & 31.053 & 4.832 & 11.377 & 190.894 & 31.332 & 4.825 & 11.384 & 189.329 & 31.381 & 4.817 & 11.392 & 188.745\\
+02 & 3,000/64 & Small, epoch cosine & 29.402 & 5.190 & 11.898 & 168.607 & 29.464 & 5.188 & 11.895 & 166.362 & 29.472 & 5.190 & 11.890 & 165.283\\
+03 & 3,000/64 & Medium reference & 29.876 & 5.003 & 11.959 & 190.930 & 29.723 & 5.008 & 11.971 & 188.099 & 29.708 & 5.006 & 11.974 & 187.370\\
+04 & 3,000/64 & Cylindrical, unit phase & 34.452 & 3.709 & 11.137 & 168.509 & 34.783 & 3.647 & 11.140 & 168.188 & 34.855 & 3.627 & 11.143 & 168.023\\
+05 & 3,000/64 & Cartesian & 33.668 & 4.561 & 11.283 & 173.537 & 32.867 & 4.477 & 11.316 & 171.322 & 32.821 & 4.460 & 11.334 & 170.565\\
+06 & 3,000/64 & Large & 29.310 & 4.984 & 11.620 & 168.458 & 29.207 & 4.967 & 11.636 & 167.731 & 29.204 & 4.961 & 11.641 & 167.567\\
+07 & 3,000/64 & \(0.5\times\sigma\) & 30.039 & \textbf{5.739} & 11.896 & 178.803 & 30.141 & 5.721 & 11.885 & 179.095 & 30.174 & 5.715 & 11.885 & 179.110\\
+08 & 3,000/64 & \(0.75\times\sigma\) & 29.736 & 5.472 & 12.044 & 183.839 & 29.988 & 5.462 & 12.040 & 183.638 & 30.020 & 5.461 & 12.043 & 183.585\\
+09 & 3,000/64 & \(1.25\times\sigma\) & 30.768 & 4.898 & 12.000 & 206.801 & 30.869 & 4.936 & 12.004 & 205.803 & 30.894 & 4.943 & 12.005 & 205.423\\
+10 & 3,000/64 & Flat sigma, same RMS & 29.901 & 5.638 & 12.035 & 193.379 & 30.024 & 5.638 & 12.021 & 188.789 & 30.143 & 5.633 & 12.015 & 188.000\\
+11 & 3,000/64 & Jamendo sigma, RMS match & 31.714 & 5.049 & 12.013 & 188.440 & 32.112 & 5.077 & 12.012 & 189.587 & 32.207 & 5.078 & 12.010 & 189.738\\
+12 & 3,000/64 & Raw Jamendo sigma & 29.787 & 5.712 & 11.994 & \textbf{153.992} & 29.887 & 5.694 & 11.988 & 154.295 & 29.911 & 5.690 & 11.989 & 154.472\\
+13 & 3,000/64 & Flat sigma 0.66 & 45.802 & 2.688 & 10.583 & 179.326 & 46.656 & 2.606 & 10.562 & 179.974 & 46.787 & 2.586 & 10.560 & 181.570\\
+14 & 3,000/64 & Frequency-first pooling & 29.777 & 4.823 & 11.925 & 208.925 & 29.751 & 4.850 & 11.937 & 207.969 & 29.775 & 4.845 & 11.942 & 208.078\\
+15 & 3,000/64 & Temporal dilation & 34.051 & 4.517 & 11.640 & 190.883 & 34.223 & 4.523 & 11.659 & 191.170 & 34.311 & 4.520 & 11.660 & 191.263\\
+16 & 3,000/64 & FiLM time conditioning & 30.915 & 5.170 & 12.052 & 159.390 & 31.004 & 5.181 & 12.080 & 161.028 & 31.065 & 5.177 & 12.086 & 161.834\\
+17 & 3,000/64 & Multiscale conditioning & 30.482 & 4.936 & \textbf{12.155} & 155.626 & 30.885 & 4.940 & 12.175 & 156.576 & 30.972 & 4.936 & 12.184 & 156.677\\
+18 & 3,000/64 & ConvNeXt-style blocks & 36.567 & 5.093 & 10.529 & 238.715 & 36.911 & 5.087 & 10.537 & 235.647 & 36.994 & 5.084 & 10.537 & 234.996\\
+19 & 3,000/64 & Band TCN & 36.370 & 3.021 & 9.623 & 737.821 & 36.282 & 3.024 & 9.631 & 737.886 & 36.262 & 3.025 & 9.633 & 737.907\\
+20 & 3,000/64 & Band attention & 32.637 & 4.868 & 11.381 & 637.454 & 32.512 & 4.881 & 11.393 & 636.906 & 32.485 & 4.884 & 11.396 & 636.780\\
+21 & 3,000/64 & Reduced polar NCSN++ & 31.566 & 4.418 & 11.520 & 232.391 & 31.809 & 4.367 & 11.510 & 238.383 & 31.718 & 4.375 & 11.513 & 236.225\\
+22 & 3,000/64 & Small, \(0.75\times\sigma\) & \textbf{29.114} & 5.723 & 11.362 & 190.527 & 29.232 & 5.708 & 11.404 & 188.480 & 29.279 & 5.701 & 11.417 & 187.981\\
+23 & 3,000/64 & Cartesian band TCN & 86.380 & 2.772 & 6.819 & 809.063 & 86.340 & 2.777 & 6.820 & 807.516 & 86.332 & 2.778 & 6.820 & 807.179\\
+24 & 1,500/128 & Small, batch 128 & 33.254 & 5.472 & 10.816 & 188.630 & 33.426 & 5.433 & 10.858 & 183.712 & 33.569 & 5.426 & 10.847 & 183.246\\
+\bottomrule
+\end{tabular*}}
+
+\note{\(B\) = effective batch, SDR = SI-SDR, fwS = fwSSNR, Spec = logSpecMSE. Bold marks each NFE-6 postfilter leader. A25 (separate velocity heads) has a recipe and no shared score.}
+
+\textbf{Noise.} Raw Jamendo \(\sigma_f\) uses the per-band 99.7th percentile of clean--coarse residual RMS over training clips, divided by three and smoothed across frequency. A11 rescales that curve to the original RMS. A07, A08, and A09 keep the original shape and change its scale. A10 keeps its RMS and drops the shape.
+
+\textbf{Network changes.} A14 pools frequency first. A15 dilates the bottleneck in time. A16 learns a time-dependent scale and shift. A17 injects the coarse input at several resolutions. A18 replaces standard residual convolutions with depthwise blocks. Sizes in millions: A16 8.65, A17 8.18, A18 4.04, A19 4.36, A20 5.67, A21 8.79, A23 3.97.
+
+\textbf{Readout.} A12 has the best spectral error. A22 has the best FAD at NFE 6. Going from 6 to 24 calls improved FAD in just 7 of 24 arms. The median absolute FAD change was 0.17, so subsequent screens used NFE 6.
+
+\newpage
+\pagetitle{Continuations and new recipes}
+All scores on this page are at 4.5 kbps and NFE 6 on the same 512 tracks. \textit{Fit h} is cumulative elapsed fit time per two-GPU run.
+
+\subhead{Six continuations from 192k to 384k}
+{\small
+\begin{tabular}{@{}rlrrrrrrrr@{}}
+\toprule
+ID & Recipe & Updates & Batch & \scores & \(\Delta\)FAD & Fit h \\
+\midrule
+02 & Small, epoch cosine & 6,000 & 64 & 23.27 & 5.26 & 12.24 & 142.81 & $-6.14$ & 2.38 \\
+03 & Medium reference & 6,000 & 64 & 23.25 & 5.19 & 12.32 & 139.80 & $-6.62$ & 3.82 \\
+12 & Raw Jamendo sigma & 6,000 & 64 & 23.20 & 5.63 & 12.31 & 158.26 & $-6.59$ & 3.83 \\
+17 & Multiscale & 6,000 & 64 & 22.93 & 5.06 & 12.25 & 144.22 & $-7.55$ & 4.18 \\
+20 & Band attention & 6,000 & 64 & 25.60 & 6.17 & 12.17 & 312.85 & $-7.04$ & 0.92 \\
+22 & Small, \(0.75\times\sigma\) & 6,000 & 64 & 24.85 & 5.23 & 12.18 & 147.60 & $-4.27$ & 2.37 \\
+\bottomrule
+\end{tabular}
+}
+\note{\(\Delta\)FAD = 384k minus 192k for the same arm. At 384k the runs reached 6,000 updates.}
+
+\textbf{Readout.} All six improved FAD. A02 and A03 had almost identical FAD, with A02 taking 38\% less fit time. A20 made the largest paired gains, reaching 6.17 dB SI-SDR while its spectral error fell from 637.45 to 312.85. A22 lost about 0.49 dB SI-SDR even as its FAD and spectral error improved.
+
+\subhead{Three new recipes at 192k}
+{\small
+\begin{tabular}{@{}rlrrrrrrr@{}}
+\toprule
+ID & Recipe & Updates & Batch & \scores & Fit h \\
+\midrule
+26 & Small, \(0.75\times\sigma\) + epoch cosine & 3,000 & 64 & 34.01 & 5.55 & 10.92 & 195.43 & 1.17 \\
+27 & Medium, multiscale + raw Jamendo sigma & 3,000 & 64 & 29.35 & 5.49 & 12.17 & 160.80 & 2.09 \\
+28 & Small, multiscale + original sigma & 3,000 & 64 & 33.81 & 4.40 & 10.93 & 184.74 & 1.32 \\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Readout.} A26 lost to A22 on all four metrics. A27 improved FAD and SI-SDR over A17, but A12 still gave better SI-SDR and spectral error than A27. A28 improved spectral error over A01 while the other three metrics fell. A27 is the combination carried into the four-GPU matrix.
+
+\subhead{Historical checkpoints re-scored on these 512 tracks}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Checkpoint & Updates & Batch & \scores & Fit h \\
+\midrule
+Small cylindrical + disk loss & 16,000 & 64 & 18.87 & 5.24 & 12.58 & 137.61 & 7.42 \\
+Large Cartesian & 12,117 & 64 & 13.79 & 5.07 & 12.55 & 137.70 & 15.48 \\
+\bottomrule
+\end{tabular}
+\note{These are the same historical weights as the corresponding test rows on page 2. The changed cohort explains why the reported FAD is different.}
+
+\subhead{What the validation curves added}
+A17 led SI-SDR at 64k crops (5.04 dB) and gave the best W\&B spectral error at 192k (0.969). A12 and A22 both reached about 6.07 dB in training validation at 192k. A02 had only 3.05 dB at 96k, then beat A01 at 192k on both logged metrics. An early SI-SDR ranking would have missed A02's improvement.
+
+A20 reached 384k in 0.92 hours and its validation spectral curve was still falling. That earned it a continuation and a test with A12's noise curve. Initial cache-backed runs used the full training track order. The later online runs read the same source split and made NDAC crops on the GPU.
+
+\newpage
+\pagetitle{Blends and 768k results}
+Same 512 validation tracks, 4.5 kbps, and NFE 6. All blend rows use the frozen 192k checkpoints. The blend is
+\[
+\hat x_\lambda = y_{\mathrm{NDAC}}+\lambda\big(\hat x_{\mathrm{postfilter}}-y_{\mathrm{NDAC}}\big).
+\]
+
+\subhead{Inference blend sweep}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Checkpoint & Enhancement weight & Updates & Batch & \scores \\
+\midrule
+NDAC-75 & 0 & --- & --- & 60.85 & 7.25 & \textbf{15.35} & 140.49 \\
+A12 & 0.25 & 3,000 & 64 & 41.89 & \textbf{7.50} & 14.25 & \textbf{126.58} \\
+A12 & 0.50 & 3,000 & 64 & \textbf{14.75} & 7.28 & 12.84 & 135.81 \\
+A12 & 0.75 & 3,000 & 64 & 24.06 & 6.63 & 12.20 & 145.83 \\
+A12 & 1.00 & 3,000 & 64 & 29.79 & 5.71 & 11.99 & 153.99 \\
+A22 & 0.25 & 3,000 & 64 & 54.17 & 7.46 & 14.42 & 131.85 \\
+A22 & 0.50 & 3,000 & 64 & 24.61 & 7.23 & 12.81 & 139.52 \\
+A22 & 0.75 & 3,000 & 64 & 21.54 & 6.61 & 11.64 & 161.12 \\
+A22 & 1.00 & 3,000 & 64 & 29.11 & 5.72 & 11.36 & 190.53 \\
+\bottomrule
+\end{tabular}
+
+\textbf{Readout.} The 50\% A12 blend beats the historical small disk model on all four scores. It comes within 0.96 FAD points of historical large Cartesian and gains 2.21 dB SI-SDR over it. Against NDAC, it keeps roughly the same SI-SDR but reduces fwSSNR by 2.52. The 25\% blend improves SI-SDR on 85\% of tracks, with a mean artist-weighted gain of 0.26 dB.
+
+\subhead{Longer comparison at 768k, no blending}
+\begin{tabular}{@{}rlrrrrrrr@{}}
+\toprule
+ID & Recipe & Updates & Batch & \scores & Fit h \\
+\midrule
+12 & U-Net, raw Jamendo sigma & 12,000 & 64 & \textbf{19.59} & 5.43 & \textbf{12.60} & \textbf{130.70} & 8.19 \\
+20 & Band attention, original sigma & 12,000 & 64 & 24.55 & 6.04 & 11.99 & 189.25 & 2.10 \\
+29 & Band attention, raw Jamendo sigma & 12,000 & 64 & 24.46 & \textbf{6.10} & 11.84 & 200.92 & 2.45 \\
+\bottomrule
+\end{tabular}
+\note{All three reached 12,000 updates. A12/A20 continued online after 384k. A29 trained online from scratch.}
+
+\textbf{Readout.} A12 improved from 23.20 to 19.59 FAD and 158.26 to 130.70 spectral error as training doubled. It had lower spectral error on 71\% of tracks versus A20 and 78\% versus A29. A20/A29 retain higher SI-SDR. Raw sigma gave A29 a small SI-SDR gain over A20 and worse spectral error. The informal listening favorite at this stage was A12.
+
+\subhead{Training settings for these rounds}
+The standard schedule used AdamW, warmup over 500 batch-64-equivalent updates to \(2\times10^{-4}\), a plateau through 10k, then cosine decay to \(10^{-5}\) at 12k. A02/A26 used epoch cosine from \(2\times10^{-4}\) to \(10^{-6}\) over 40 epochs. A24 doubled effective batch size and adjusted EMA decay to keep its horizon comparable by crop count. The published FlowDec reference uses constant Adam at \(10^{-4}\), with EMA 0.999.
+
+\newpage
+\pagetitle{Long runs and final comparison}
+\subhead{Four-GPU matrix, A30--A41}
+The first target is 24,000 updates (1.536M scheduled crops). Train from scratch with online NDAC. Effective batch is 64: four GPUs, microbatch four and accumulation four for U-Net, or microbatch two and accumulation eight for band attention. Start with ten-hour allocations. Freeze the 24k checkpoints before promoting selected arms to 48k.
+
+\begin{tabular}{@{}p{0.21\linewidth}p{0.16\linewidth}p{0.19\linewidth}p{0.17\linewidth}p{0.18\linewidth}@{}}
+\toprule
+Family & Control & Architecture change & High-band loss & Both \\
+\midrule
+A12, raw sigma U-Net & A30 & A31 multiscale & A32 & A33 multiscale \\
+A20, original sigma band attention & A34, width 256 & A35, width 320 & A36, width 256 & A37, width 320 \\
+A29, raw sigma band attention & A38, width 256 & A39, width 320 & A40, width 256 & A41, width 320 \\
+\bottomrule
+\end{tabular}
+
+\textbf{Scheduler.} AdamW warmup for 1k updates to \(2\times10^{-4}\), hold through 32k, then cosine decay to \(10^{-5}\) by 48k. EMA 0.999.
+
+\textbf{Artifact experiment.} Add weight 0.05 on the log-magnitude error of the predicted clean endpoint \(A_t+(1-t)\hat v_A\), with a nonnegative amplitude and a soft log floor. Average the \(1\text{--}2\), \(2\text{--}4\), \(4\text{--}8\), and \(8\text{--}16\) kHz bands equally. This tests whether an explicit reconstruction term makes high harmonics cleaner. Compare with the same model trained on just the flow loss. Score the same 512 clips and report per-band logSpecMSE plus matched listening examples.
+
+\note{The checkpoint export confirms A30--A40 reached 24,000 updates at batch 64. It contains no A41 checkpoint or 24k score report. The released FlowDec test score appears on page 2.}
+
+\subhead{Final FlowDec-budget experiment}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Budget & Crop draws & Two-second exposure \\
+\midrule
+Our 12k update comparison & 768,000 & 427 hours \\
+Four-GPU 24k milestone & 1,536,000 & 853 hours \\
+Four-GPU 48k milestone & 3,072,000 & 1,707 hours \\
+FlowDec postfilter, 800k updates & 51,200,000 & 28,444 hours \\
+\bottomrule
+\end{tabular}
+
+\textbf{Four fresh runs at 800k.}
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\topsep}{3pt}
+\item Stock, full-width FlowDec NCSN++ on Jamendo, with Cartesian flow, constant Adam \(10^{-4}\), EMA 0.999, and the released feature and noise settings.
+\item Our first winner from the four-GPU comparison.
+\item Our second winner from the same comparison.
+\item Full-width NCSN++ with the winning objective and compatible settings.
+\end{enumerate}
+
+Use 64 real crops per update on the same audited train split. The strict 75m training comparison uses the same rate mix in all four runs: 3.0, 4.5, 6.0, and 7.5 kbps. Score at 4.5 kbps, NFE 6, with the same held-out clips, NDAC baseline, and released FlowDec-75m EMA. FlowDec prepared 2,778 hours of pairs from music, speech, sounds, and mixtures. Here the data substitution is Jamendo, with the update and crop budget matched.
+
+\subhead{Score sources}
+\note{Full-test scores come from \nolinkurl{jamendo-all10-nfe6-v1} and \nolinkurl{jamendo-test-flowdec75m-vs-a12-nfe6}. Validation scores come from the 192k NFE sweep, the round-two review, and the 768k review. Scores are shown to two or three decimals. The budget columns use the scored-checkpoint export. Validation curves are summarized as milestones. Model definitions and flags follow the \texttt{flow\_bitrate} source. Paper numbers are from \href{https://arxiv.org/html/2503.01485v1}{Welker et al., FlowDec, ICLR 2025, Table 8}.}
+\end{document}
+

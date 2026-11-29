@@ -10,7 +10,7 @@ import soundfile as sf
 import torch
 import torch.nn.functional as F
 
-from .ablation_models import BandSplitVelocity, reduced_ncsnpp
+from .ablation_models import BandSplitVelocity, real_ncsnpp
 from .codec import BLOCK_SAMPLES, CODEBOOKS, SAMPLE_RATE, FlowCodec, flowdec_backbone
 from .cyfm_unet import CylindricalUNet
 from .data import matched_seed
@@ -32,6 +32,7 @@ class Postfilter(pl.LightningModule):
             raise ValueError(f"Unknown bridge geometry: {geometry}")
         self.save_hyperparameters()
         self.jamendo = config.get("dataset") == "jamendo"
+        self.flowdec_multirate = config.get("flowdec_multirate", False)
         self.backbone_name = config.get("backbone", "cyfm")
         self.optimizer_recipe = config.get("optimizer_recipe", self.backbone_name)
         self.polar_state = geometry == "cylindrical"
@@ -74,7 +75,9 @@ class Postfilter(pl.LightningModule):
                 raise ValueError("The original FlowDec backbone requires Cartesian inputs")
             self.network = flowdec_backbone()
         elif architecture == "ncsnpp":
-            self.network = reduced_ncsnpp(2 * channels)
+            self.network = real_ncsnpp(2 * channels)
+        elif architecture == "ncsnpp-full":
+            self.network = real_ncsnpp(2 * channels, reduced=False)
         elif architecture in {"band-tcn", "band-attention"}:
             self.network = BandSplitVelocity(2 * channels, attention=architecture == "band-attention",
                                              width=config.get("band_width", 256))
@@ -123,11 +126,13 @@ class Postfilter(pl.LightningModule):
         return self
 
     @torch.no_grad()
-    def coarse_audio(self, audio):
+    def coarse_audio(self, audio, rates=None):
         # Keep the frozen codec and complex STFT in float32 under mixed precision.
         with torch.autocast(device_type=audio.device.type, enabled=False):
             samples = audio.shape[-1] if self.jamendo else BLOCK_SAMPLES
             _, codes = self.codec.encode(audio.float(), samples)
+            if rates is not None:
+                return self.codec.coarse_at_rates(codes, rates, samples)
             coarse, _ = self.codec.coarse(codes, CODEBOOKS[self.rate_index], samples)
         return coarse
 
@@ -199,7 +204,7 @@ class Postfilter(pl.LightningModule):
             prediction, velocity = prediction[..., :frames], velocity[..., :frames]
         errors = (prediction - velocity).square()
         if self.phase_loss != "unit":
-            amplitude = state[:, :1, :, :frames]
+            amplitude = state[:, :1] if self.flowdec_multirate else state[:, :1, :, :frames]
             if self.phase_loss == "disk":
                 weight = amplitude.square()
             else:
@@ -265,8 +270,12 @@ class Postfilter(pl.LightningModule):
             else:
                 audio, seeds = audio
                 coarse = None
+            example_seeds = seeds.tolist()
+            if self.flowdec_multirate:
+                rates = [matched_seed("flowdec-codebooks", seed) % len(CODEBOOKS) for seed in example_seeds]
+                coarse = self.coarse_audio(audio, torch.tensor(rates, device=audio.device))
             _, condition, target, info = self.prepare(audio, coarse)
-            result = self.velocity_errors(condition, target, info[1], example_seeds=seeds.tolist(),
+            result = self.velocity_errors(condition, target, info[1], example_seeds=example_seeds,
                                           include_highband=bool(self.highband_loss_weight))
             errors, highband = result if self.highband_loss_weight else (result, None)
             flow_sum = errors.masked_fill(seeds[:, None] < 0, 0).sum()
@@ -275,7 +284,9 @@ class Postfilter(pl.LightningModule):
             window, microbatch = divmod(batch_idx, accumulate)
             world_size = self.trainer.world_size
             window_size = loader.batch_size * accumulate * world_size
-            count = min(window_size, len(loader.dataset) - window * window_size)
+            count = window_size
+            if not self.flowdec_multirate:
+                count = min(window_size, len(loader.dataset) - window * window_size)
             if microbatch == 0:
                 self.update_loss_sum = flow_sum.detach().clone()
             else:
