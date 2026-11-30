@@ -23,7 +23,7 @@
 {\large Flow matching at 4.5 kbps}\par
 \note{Experiment record \enspace $\cdot$ \enspace 29 November 2026}
 
-\textbf{Question.} Can a flow postfilter make 4.5 kbps NDAC sound cleaner while preserving the details of the original recording? We changed the flow geometry, loss, starting noise, and network. Released FlowDec gave the lowest Jamendo-test FAD. The original Cartesian model led among our scratch-trained models. At matched 768k crops, A12 gave the best spectral scores and was the informal listening favorite. The strongest blend so far is the earlier A12 checkpoint at 50\% strength.
+\textbf{Question.} Can a flow postfilter make 4.5 kbps NDAC sound cleaner while preserving the details of the original recording? We changed the flow geometry, loss, starting noise, and network. Released FlowDec gave the lowest Jamendo-test FAD. The original Cartesian model led among our scratch-trained models on the test split. A12 was the informal listening favorite at 12k updates. At 24k, A31 led on validation FAD and full-band spectral error, while A39 led the postfilters on SI-SDR.
 
 \subhead{Data and scoring}
 \begin{tabular}{@{}lrrr@{}}
@@ -270,6 +270,55 @@ ID & Recipe & Updates & Batch & \scores & Fit h \\
 The standard schedule used AdamW, warmup over 500 batch-64-equivalent updates to \(2\times10^{-4}\), a plateau through 10k, then cosine decay to \(10^{-5}\) at 12k. A02/A26 used epoch cosine from \(2\times10^{-4}\) to \(10^{-6}\) over 40 epochs. A24 doubled effective batch size and adjusted EMA decay to keep its horizon comparable by crop count. The published FlowDec reference uses constant Adam at \(10^{-4}\), with EMA 0.999.
 
 \newpage
+\pagetitle{Four-GPU results at 24,000 updates}
+Same 512 Jamendo validation tracks, 357 artists, 4.5 kbps, NFE 6, seeds 2 and 3. All scored postfilters used EMA and a batch of 64, or 1,536,000 scheduled crop slots. GPU batch and accumulation count crops per GPU per forward pass and forward passes per update, respectively. Fit time is for the full four-GPU run.
+
+\begin{tabular}{@{}rlrrrrrrrr@{}}
+\toprule
+Arm & Network or change & Updates & Batch & GPU batch & Accum. & \scores \\
+\midrule
+--- & NDAC-75 & --- & --- & --- & --- & 60.85 & \textbf{7.25} & \textbf{15.35} & 140.49 \\
+30 & U-Net, raw \(\sigma\) & 24,000 & 64 & 4 & 4 & 16.61 & 5.44 & 12.82 & 129.48 \\
+31 & A30, multiscale & 24,000 & 64 & 4 & 4 & \textbf{15.61} & 5.49 & 12.89 & \textbf{124.70} \\
+32 & A30, high-band loss & 24,000 & 64 & 4 & 4 & 17.81 & 5.46 & 12.90 & 217.11 \\
+33 & A31, high-band loss & 24,000 & 64 & 4 & 4 & 16.56 & 5.48 & 12.87 & 127.30 \\
+34 & Band attention, original \(\sigma\) & 24,000 & 64 & 2 & 8 & 33.37 & 5.24 & 11.32 & 380.57 \\
+35 & A34, width 320 & 24,000 & 64 & 2 & 8 & 23.36 & 5.85 & 11.94 & 145.83 \\
+36 & A34, high-band loss & 24,000 & 64 & 2 & 8 & 36.01 & 4.83 & 10.97 & 491.77 \\
+37 & A35, high-band loss & 24,000 & 64 & 2 & 8 & 26.11 & 5.96 & 11.50 & 293.05 \\
+38 & Band attention, raw \(\sigma\) & 24,000 & 64 & 2 & 8 & 24.00 & 6.09 & 11.96 & 152.82 \\
+39 & A38, width 320 & 24,000 & 64 & 2 & 8 & 23.57 & 6.11 & 12.01 & 141.07 \\
+40 & A38, high-band loss & 24,000 & 64 & 2 & 8 & 23.43 & 6.09 & 11.99 & 147.46 \\
+\bottomrule
+\end{tabular}
+\note{FAD is scaled by 100. A41 has no score in this plan.}
+
+\subhead{LogSpecMSE by band, lower is better}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Arm & 1--2 kHz & 2--4 kHz & 4--8 kHz & 8--16 kHz & 16--24 kHz & Fit h \\
+\midrule
+NDAC & \textbf{57.86} & \textbf{69.09} & \textbf{73.29} & \textbf{83.68} & 272.01 & --- \\
+A30 & 78.47 & 99.28 & 100.56 & 111.91 & 186.01 & 8.62 \\
+A31 & 78.15 & 96.98 & 97.29 & 107.27 & \textbf{178.57} & 9.39 \\
+A32 & 78.45 & 96.59 & 96.58 & 114.50 & 448.30 & 8.65 \\
+A33 & 77.38 & 95.72 & 96.24 & 105.50 & 189.03 & 9.42 \\
+A34 & 97.84 & 131.31 & 172.69 & 275.05 & 727.05 & 2.57 \\
+A35 & 84.84 & 102.92 & 106.96 & 126.16 & 215.36 & 2.72 \\
+A36 & 105.99 & 160.34 & 223.53 & 369.10 & 931.92 & 2.82 \\
+A37 & 88.14 & 121.39 & 147.81 & 212.48 & 544.22 & 3.37 \\
+A38 & 84.16 & 105.13 & 112.12 & 135.72 & 223.94 & 3.10 \\
+A39 & 83.72 & 103.52 & 108.49 & 128.21 & 198.55 & 3.13 \\
+A40 & 82.25 & 102.76 & 108.14 & 126.54 & 219.88 & 3.38 \\
+\bottomrule
+\end{tabular}
+
+\textbf{Readout.} A31 improved full-band error on 84\% of tracks versus A30. Across artists, the difference was \(-4.80\) (95\% interval \([-5.30,-4.32]\)). A33 improved all four 1--16 kHz bands versus A31, with a worse 16--24 kHz score and higher FAD. A32, A36, and A37 show large spectral regressions with the same auxiliary loss. NDAC still has the lowest errors from 1 to 16 kHz.
+
+\textbf{H200 picks.} A31 (8.18M parameters) leads on FAD and full-band logSpecMSE. A39 (8.35M) gives the best postfilter SI-SDR and takes one-third the fit time. Its paired artist-level SI-SDR gain over A31 is \(0.63\) dB (95\% interval \([0.58,0.68]\)). A33 is the listening comparison for the 1--16 kHz question. This score bundle contains no listening results.
+\note{Plan \nolinkurl{jamendo-k6-long4-val512-nfe6-24k-a30-40}. Scored checkpoint prefixes: A31 \texttt{02634866d128}, A39 \texttt{2fc74df2baa0}.}
+
+\newpage
 \pagetitle{Long runs and final comparison}
 \subhead{Four-GPU matrix, A30--A41}
 The first target is 24,000 updates (1.536M scheduled crops). Train from scratch with online NDAC. Effective batch is 64: four GPUs, microbatch four and accumulation four for U-Net, or microbatch two and accumulation eight for band attention. Start with ten-hour allocations. Freeze the 24k checkpoints before promoting selected arms to 48k.
@@ -288,7 +337,7 @@ A29, raw sigma band attention & A38, width 256 & A39, width 320 & A40, width 256
 
 \textbf{Artifact experiment.} Add weight 0.05 on the log-magnitude error of the predicted clean endpoint \(A_t+(1-t)\hat v_A\), with a nonnegative amplitude and a soft log floor. Average the \(1\text{--}2\), \(2\text{--}4\), \(4\text{--}8\), and \(8\text{--}16\) kHz bands equally. This tests whether an explicit reconstruction term makes high harmonics cleaner. Compare with the same model trained on just the flow loss. Score the same 512 clips and report per-band logSpecMSE plus matched listening examples.
 
-\note{The checkpoint export confirms A30--A40 reached 24,000 updates at batch 64. It contains no A41 checkpoint or 24k score report. The released FlowDec test score appears on page 2.}
+\note{The preceding page reports A30--A40 at 24,000 updates. The released FlowDec test score appears on page 2.}
 
 \subhead{Final FlowDec-budget experiment}
 \begin{tabular}{@{}lrl@{}}
@@ -305,9 +354,9 @@ FlowDec postfilter, 800k updates & 51,200,000 & 28,444 hours \\
 \textbf{Four fresh runs at 800k.}
 \begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\topsep}{3pt}
 \item Stock, full-width FlowDec NCSN++ on Jamendo, with Cartesian flow, constant Adam \(10^{-4}\), EMA 0.999, and the released feature and noise settings.
-\item Our first winner from the four-GPU comparison.
-\item Our second winner from the same comparison.
-\item Full-width NCSN++ with the winning objective and compatible settings.
+\item Proposed: A31 multiscale U-Net with raw Jamendo start noise and cylindrical disk loss.
+\item Proposed: A39 width-320 band attention with raw Jamendo start noise and cylindrical disk loss.
+\item Full-width NCSN++ with cylindrical disk loss and squared-magnitude phase weighting.
 \end{enumerate}
 
 Use 64 real crops per update on the same audited train split. The strict 75m training comparison uses the same rate mix in all four runs: 3.0, 4.5, 6.0, and 7.5 kbps. Score at 4.5 kbps, NFE 6, with the same held-out clips, NDAC baseline, and released FlowDec-75m EMA. FlowDec prepared 2,778 hours of pairs from music, speech, sounds, and mixtures. Here the data substitution is Jamendo, with the update and crop budget matched.

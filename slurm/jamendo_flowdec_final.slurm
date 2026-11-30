@@ -17,7 +17,9 @@ cd "${SLURM_SUBMIT_DIR}"
 case "${SLURM_ARRAY_TASK_ID}" in
   0) formulation=cartesian ;;
   1) formulation=cylindrical-disk ;;
-  *) echo "Select Slurm array task 0 or 1." >&2; exit 2 ;;
+  31) formulation=a31 ;;
+  39) formulation=a39 ;;
+  *) echo "Select Slurm array task 0, 1, 31 or 39." >&2; exit 2 ;;
 esac
 
 campaign=jamendo-flowdec-h200-v1

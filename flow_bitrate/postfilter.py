@@ -33,6 +33,7 @@ class Postfilter(pl.LightningModule):
         self.save_hyperparameters()
         self.jamendo = config.get("dataset") == "jamendo"
         self.flowdec_multirate = config.get("flowdec_multirate", False)
+        self.flowdec_budget = self.flowdec_multirate or config.get("flowdec_budget", False)
         self.backbone_name = config.get("backbone", "cyfm")
         self.optimizer_recipe = config.get("optimizer_recipe", self.backbone_name)
         self.polar_state = geometry == "cylindrical"
@@ -204,7 +205,7 @@ class Postfilter(pl.LightningModule):
             prediction, velocity = prediction[..., :frames], velocity[..., :frames]
         errors = (prediction - velocity).square()
         if self.phase_loss != "unit":
-            amplitude = state[:, :1] if self.flowdec_multirate else state[:, :1, :, :frames]
+            amplitude = state[:, :1] if self.flowdec_budget else state[:, :1, :, :frames]
             if self.phase_loss == "disk":
                 weight = amplitude.square()
             else:
@@ -285,7 +286,7 @@ class Postfilter(pl.LightningModule):
             world_size = self.trainer.world_size
             window_size = loader.batch_size * accumulate * world_size
             count = window_size
-            if not self.flowdec_multirate:
+            if not self.flowdec_budget:
                 count = min(window_size, len(loader.dataset) - window * window_size)
             if microbatch == 0:
                 self.update_loss_sum = flow_sum.detach().clone()

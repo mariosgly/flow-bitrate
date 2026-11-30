@@ -305,6 +305,7 @@ def tiny_rows(rows):
 
 def main():
     launched_at = float(os.environ.get("FLOW_ALLOCATION_STARTED_AT", time.time()))
+    final_arms = {"a31": 31, "a39": 39}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=ROOT / "configs/postfilter.json")
     parser.add_argument("--geometry", choices=("cartesian", "disk", "cylindrical", "warped-disk"),
@@ -324,8 +325,10 @@ def main():
     parser.add_argument("--name")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--ablation", type=int, choices=ARMS, metavar="ARM")
-    parser.add_argument("--flowdec-final", choices=("cartesian", "cylindrical-disk"),
-                        help="Full-width FlowDec-75m training on Jamendo with effective batch 64")
+    parser.add_argument("--flowdec-final", choices=("cartesian", "cylindrical-disk", *final_arms),
+                        help="Train on Jamendo with the FlowDec-75m update budget and effective batch 64")
+    parser.add_argument("--single-rate", action="store_true",
+                        help="Train the final run at 4.5 kbps (six codebooks) only")
     parser.add_argument("--target-updates", type=int, help="FlowDec final run cap (default: 800000)")
     parser.add_argument("--campaign", help="Stable run directory suffix for automatic resume")
     parser.add_argument("--target-crops", type=int, help="Total scheduled crop slots for an ablation arm")
@@ -342,8 +345,11 @@ def main():
     jamendo = config.get("dataset") == "jamendo"
     recipe = ARMS.get(args.ablation)
     final_recipe = args.flowdec_final
+    final_arm = final_arms.get(final_recipe)
     if args.target_updates is not None and not final_recipe:
         parser.error("--target-updates requires --flowdec-final")
+    if args.single_rate and not final_recipe:
+        parser.error("--single-rate requires --flowdec-final")
     if args.campaign is not None and (
         not args.campaign or args.resume or args.name or Path(args.campaign).name != args.campaign
         or args.campaign in {".", ".."}
@@ -357,9 +363,13 @@ def main():
             parser.error("--flowdec-final requires a stable --campaign for resuming")
         if (any(value is not None for value in (
                 args.ablation, args.geometry, args.backbone, args.flowdec_match, args.ema,
-                args.train_cache, args.target_crops, args.noise_calibration,
+                args.train_cache, args.target_crops,
         )) or args.phase_loss != "unit"):
-            parser.error("--flowdec-final supplies its own backbone, objective, noise and online codec settings")
+            parser.error("--flowdec-final supplies its own backbone, objective and online codec settings")
+        if final_arm is None and args.noise_calibration is not None:
+            parser.error("The two NCSN++ final runs use the released FlowDec noise curve")
+        if final_arm is not None and args.noise_calibration is None:
+            parser.error("A31 and A39 require their Jamendo --noise-calibration JSON")
         args.batch_size = 16 if args.batch_size is None else args.batch_size
         if args.batch_size not in {1, 2, 4, 8, 16}:
             parser.error("Use 1, 2, 4, 8 or 16 crops per GPU to keep the effective batch at 64")
@@ -377,6 +387,16 @@ def main():
             args.geometry, args.phase_loss, args.backbone = "cylindrical", "disk", "cyfm"
         config.update(architecture="ncsnpp-full", optimizer_recipe="flowdec", precision="32-true",
                       ema=True, ema_decay=0.999, effective_batch=64, flowdec_multirate=True)
+        if final_arm is not None:
+            winner = ARMS[final_arm]
+            args.name = f"jamendo-a{final_arm:02d}-{winner.name}-ema-k6-seed{args.seed}"
+            args.geometry, args.phase_loss, args.backbone = winner.geometry, winner.phase_loss, "cyfm"
+            config.update(ablation_arm=final_arm, width=winner.width, architecture=winner.architecture,
+                          band_width=winner.band_width, start_noise=winner.noise,
+                          noise_calibration=json.loads(args.noise_calibration.read_text()))
+        if args.single_rate:
+            config.update(flowdec_multirate=False, flowdec_budget=True)
+            args.name += "-fixed4p5"
     elif recipe:
         long_run = recipe.schedule == "wsd-long"
         world_size = args.devices * args.nodes
