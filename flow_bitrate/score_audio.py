@@ -23,12 +23,15 @@ METHODS = ("teacher", "student")
 def load_manifest(path):
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        if not set(COLUMNS).issubset(reader.fieldnames or ()):
-            raise ValueError(f"Expected columns {', '.join(COLUMNS)} in {path}")
+        fields = set(reader.fieldnames or ())
+        id_column = "clip_id" if "clip_id" in fields else "id"
+        if id_column not in fields or not set(COLUMNS[1:]).issubset(fields):
+            raise ValueError(f"Expected clip_id (or id), {', '.join(COLUMNS[1:])} in {path}")
         rows = []
         seen = set()
         for row in reader:
-            values = {key: (row[key] or "").strip() for key in COLUMNS}
+            values = {key: (row[key] or "").strip() for key in COLUMNS[1:]}
+            values["clip_id"] = (row[id_column] or "").strip()
             if not all(values.values()):
                 raise ValueError(f"Missing clip ID or audio path in {path}, line {reader.line_num}")
             clip_id = values["clip_id"]
@@ -106,7 +109,7 @@ def report(jobs, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path, help=f"CSV with columns {', '.join(COLUMNS)}")
+    parser.add_argument("manifest", type=Path, help=f"CSV with clip_id (or id), {', '.join(COLUMNS[1:])}")
     parser.add_argument("--output", type=Path, required=True, help="Shared directory for clip records and reports")
     parser.add_argument("--clap-weights", type=Path, default=DEFAULT_CLAP)
     parser.add_argument("--device", choices=("cpu",), default="cpu")
