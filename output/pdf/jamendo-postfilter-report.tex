@@ -52,10 +52,10 @@ logSpecMSE $\downarrow$ & Mean squared difference of log-power spectra. Hann win
 \bottomrule
 \end{tabular}
 }
-\note{FAD values depend on the cohort. Compare rows within a table. W\&B \texttt{val/spectral} is a different metric, a multiresolution log-magnitude absolute error.}
+\note{See \emph{How the scores are calculated} for equations. FAD values depend on the cohort. Compare rows within a table. W\&B \texttt{val/spectral} is a multiresolution log-magnitude absolute error.}
 
 \subhead{Paths and objectives}
-The model sees the coarse condition \(y\) and starts at \(z_0=y+\sigma_f\epsilon\) in the compressed complex STFT. The transform uses a 1534-sample Hann window, hop 384, \(\alpha=0.3\), and \(\beta=0.33\) from the released config. The target \(z_1\) is the clean feature.
+For each spectrogram bin, the model predicts two velocity components. The formulation determines the path from the noisy NDAC feature to the clean feature and how we compare the predicted velocity with the path's derivative.
 
 {\small
 \begin{tabular}{@{}p{0.22\linewidth}p{0.75\linewidth}@{}}
@@ -70,7 +70,98 @@ Warped disk & Path bends around zero as magnitude increases. Angular scale is \(
 \bottomrule
 \end{tabular}
 }
-\note{The disk loss tests whether phase should matter less in quiet bins. The warped disk changes the path itself. Cylindrical models take current and coarse \([A,\cos\theta,\sin\theta]\) and predict magnitude and phase velocity. Cartesian models take real and imaginary channels for both inputs.}
+\note{In the cylindrical disk loss, a phase error has less influence when the current magnitude is small. The warped disk changes the training path while keeping the Cartesian velocity loss.}
+
+\newpage
+\pagetitle{How the postfilter is trained}
+{\small
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{4pt}
+
+\textbf{Spectrogram.} Take a two-second mono crop at 48 kHz and decode it with six NDAC codebooks at 4.5 kbps. Divide both waveforms by the peak of the NDAC waveform, using a divisor of one if the peak is effectively zero. For the centered, one-sided complex STFT use a 1534-sample Hann window and a hop of 384 samples (8 ms). Compress each complex bin \(S\) as
+\[
+  C(S)=0.33\,|S|^{0.3}e^{i\arg S}.
+\]
+This gives 768 frequency bins and 251 audio frames for a two-second crop. Zero-pad on the right to 256 frames. Call the resulting coarse and clean features \(y\) and \(z_1\).
+
+\textbf{Noisy start.} At each frequency \(f\) and audio frame \(k\), draw independent unit-variance complex Gaussian noise and set \(z_0(f,k)=y(f,k)+\sigma_f\epsilon(f,k)\). Each crop draws one flow time \(t\sim\mathrm{Uniform}[0,1]\), shared by all its bins. The network sees the path state at \(t\), the unperturbed \(y\), and \(t\). The two NCSN++ runs use the released FlowDec curve. A31 and A39 use the raw Jamendo curve estimated from clean--NDAC residuals at 4.5 kbps.
+
+\textbf{Network output.} For a batch of \(B\) crops the output is a real tensor of shape \([B,2,768,T]\), with \(T=256\) for two-second inputs. Cartesian and warped disk supply four input channels (real and imaginary for each of the current state and \(y\)) and predict \((\hat v_{\mathrm{Re}},\hat v_{\mathrm{Im}})\) per bin. Cylindrical models supply six channels (\(A,\cos\theta,\sin\theta\) for each) and predict \((\hat v_A,\hat v_\theta)\) per bin. The same network call predicts the whole grid.
+
+\textbf{Loss reduction.} For each formulation below, let \(e_{b,f,k}\) be the sum of the two squared component errors, with the stated phase weight. Average over the padded grid and then over real crops in the optimizer update:
+\[
+  \mathcal L_{\mathrm{flow}}=\frac{1}{B_{\mathrm{real}}\,768\,T}
+  \sum_{b=1}^{B_{\mathrm{real}}}\sum_{f=1}^{768}\sum_{k=1}^{T}e_{b,f,k}.
+\]
+At the padded frames, earlier Jamendo runs use phase weight one. The final budget runs apply their phase-weight formula over the entire padded grid.
+
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \setlength{\topsep}{3pt}
+  \item \textbf{Cartesian / disk.} For each bin, take the straight line \(z_t=(1-t)z_0+t z_1\), with target velocity \(u=z_1-z_0\). The bin loss is \(e=(\hat v_{\mathrm{Re}}-\Re u)^2+(\hat v_{\mathrm{Im}}-\Im u)^2\).
+  \item \textbf{Cylindrical.} Write \(z_j=A_je^{i\theta_j}\) for \(j=0,1\). Set \(\delta=\theta_1-\theta_0\) and \(\Delta\theta=\operatorname{atan2}(\sin\delta,\cos\delta)\) for the shortest phase arc. The path is \(A_t=A_0+t(A_1-A_0)\), \(\theta_t=\theta_0+t\Delta\theta\). Its target velocity is \((A_1-A_0,\Delta\theta)\). Let \(d_A=\hat v_A-(A_1-A_0)\) and \(d_\theta=\hat v_\theta-\Delta\theta\). The bin loss is \(e=d_A^2+d_\theta^2\).
+  \item \textbf{Cylindrical + disk loss.} Use the same path and target. The bin loss is \(e=d_A^2+A_t^2d_\theta^2\). The magnitude used in the weight comes from the training path at \(t\).
+  \item \textbf{Cylindrical + weighted loss.} Use the same path and target. The bin loss is \(e=d_A^2+(q/\bar q)d_\theta^2\), with \(q=0.05+0.95A_t^2/(A_t^2+\tau_f^2)\). The fixed \(\bar q\) is the mean \(q\) over unpadded bins of the training calibration crops and their sampled flow times. Here \(\tau_f=\max(m\,\sigma_f^{\mathrm{FlowDec}},10^{-6})\), with \(m=1\) for the reported geometry comparisons.
+  \item \textbf{Warped disk.} Choose a signed turn \(\omega\) that minimizes \(|e^{-i\omega}z_1-z_0|^2+\tau_f^2\omega^2\) between zero and the shortest signed phase gap. The code uses 22 bisection steps. With \(a=e^{-i\omega}z_1\),
+  \[
+     z_t=e^{it\omega}\bigl((1-t)z_0+t a\bigr),
+     \qquad u_t=e^{it\omega}(a-z_0)+i\omega z_t.
+  \]
+  Compare the real and imaginary predictions with \(u_t\) using the Cartesian bin loss above.
+\end{enumerate}
+
+\textbf{Inference.} Start at noisy \(z_0\) and integrate the predicted velocity to \(t=1\) (three midpoint steps at NFE 6). The cylindrical solver clamps magnitude at zero and wraps phase. Convert the endpoint to complex form, trim the padded frames, undo the compression, run inverse STFT, and restore the waveform gain.
+}
+
+\newpage
+\pagetitle{How the scores are calculated}
+Let \(x\) be a clean ten-second clip and \(\hat x\) its reconstruction, both mono at 48 kHz. SI-SDR, fwSSNR, and logSpecMSE compare each reconstruction with the matching clean clip. For postfilters, average the available seeds within each track, then average tracks equally. FAD compares distributions over the entire cohort and is calculated separately for each inference seed.
+
+\subhead{FAD \(\times 100\) \(\downarrow\) \quad Fr\'echet Audio Distance}
+Extract one 512-dimensional LAION CLAP HTSAT-tiny audio embedding per clip with fusion disabled. Let \((\mu_x,C_x)\) and \((\mu_{\hat x},C_{\hat x})\) be the means and sample covariances of the clean and reconstructed embedding sets. For each seed compute
+\[
+  D=\|\mu_x-\mu_{\hat x}\|_2^2+
+    \operatorname{tr}\!\left(C_x+C_{\hat x}
+    -2\left(C_x^{1/2}C_{\hat x}C_x^{1/2}\right)^{1/2}\right).
+\]
+The reported value is \(100\) times the mean of the seed-level distances, with roundoff below zero clipped to zero before averaging. This measures how close the collection of reconstructed clips is to the clean collection in embedding space.
+
+\subhead{SI-SDR \(\uparrow\) \quad Scale-invariant signal-to-distortion ratio}
+Project the reconstruction onto the clean waveform to find the part explained by a single gain. The scorer uses the waveforms directly, keeping their sample means. With \(\varepsilon=10^{-12}\),
+\[
+  g=\frac{x^\top\hat x}{\max(\|x\|_2^2,\varepsilon)},\qquad
+  x_{\parallel}=g x,\qquad
+  \mathrm{SI\!-\!SDR}=10\log_{10}
+  \frac{\max(\|x_{\parallel}\|_2^2,\varepsilon)}
+       {\max(\|\hat x-x_{\parallel}\|_2^2,\varepsilon)} .
+\]
+Higher dB means less waveform energy left in the residual after the gain fit.
+
+\subhead{fwSSNR \(\uparrow\) \quad Frequency-weighted segmental SNR}
+Use 30 ms Hann-windowed frames with 75\% overlap (7.5 ms hop) and a 4096-point FFT. Divide each frame's magnitude spectrum by its sum over the retained bins (the one-sided spectrum without Nyquist), then apply the \texttt{pysepm} filter bank of 25 speech critical bands. Let \(a_{bk},\hat a_{bk}\) be the resulting clean and reconstructed magnitudes for band \(b\) and frame \(k\). With double-precision machine epsilon \(\epsilon\),
+\[
+  s_{bk}=10\log_{10}
+    \frac{a_{bk}^2}{\max\bigl((a_{bk}-\hat a_{bk})^2,\epsilon\bigr)},
+  \qquad
+  \mathrm{fwSSNR}=\underset{k}{\mathrm{mean}}\,
+    \operatorname{clip}_{[-10,35]}
+    \!\left(\frac{\sum_b a_{bk}^{0.2}s_{bk}}{\sum_b a_{bk}^{0.2}}\right).
+\]
+This measures agreement in short-time spectral shape, with more weight on bands that carry stronger clean signal. The band centers span 50 Hz to about 3.6 kHz.
+
+\subhead{logSpecMSE \(\downarrow\) \quad Log-spectrogram mean squared error}
+Compute centered, one-sided STFTs \(X,\hat X\) of the original-amplitude waveforms with a 1536-sample Hann window (32 ms) and a 384-sample hop (8 ms). Convert power to dB and compare matching bins:
+\[
+  P_X(f,k)=10\log_{10}\max\bigl(|X(f,k)|^2,10^{-8}\bigr),\qquad
+  \mathrm{logSpecMSE}=\underset{f,k}{\mathrm{mean}}\,
+      \bigl(P_X(f,k)-P_{\hat X}(f,k)\bigr)^2 .
+\]
+The power floor is \(-80\) dB. The score measures magnitude error in \(\mathrm{dB}^2\). For a per-band result, restrict the frequency average to that band.
+
+\note{Definitions follow \texttt{flow\_bitrate/score\_jamendo.py} and the
+\href{https://raw.githubusercontent.com/cobalamin/pysepm/defc47219af705a7052d382717f9b34072e8fcc4/pysepm/qualityMeasures.py}{pinned \texttt{pysepm} implementation}.}
 
 \newpage
 \pagetitle{Full Jamendo test scores}
@@ -84,7 +175,7 @@ Params & Backbone & Path / loss & Updates & Batch & \scores \\
 --- & NDAC-75 & Codec baseline & --- & --- & 59.10 & \textbf{7.43} & \textbf{15.38} & 137.02 \\
 --- & FlowDec-75m & Released EMA, Cartesian & 800,000 & 64 & \textbf{3.59} & 6.08 & 13.42 & 226.15 \\
 8.17M & A12, CyFM & Cylindrical + disk, raw sigma & 12,000 & 64 & 17.31 & 5.58 & 12.63 & \textbf{128.98} \\
-23.70M & NCSN++ & Cartesian, scratch-trained & 2,000 & 64 & 24.37 & 4.68 & 11.38 & 166.65 \\
+23.70M & NCSN++ & Cartesian, scratch-trained & 12,053 & 64 & 24.37 & 4.68 & 11.38 & 166.65 \\
 23.70M & CyFM large & Cartesian & 12,117 & 64 & 11.38 & 5.22 & 12.57 & 136.02 \\
 23.70M & CyFM large & Warped disk & 12,089 & 64 & 13.02 & 4.95 & 12.59 & 135.84 \\
 23.71M & CyFM large & Cylindrical & 12,051 & 64 & 16.37 & 5.14 & 12.44 & 135.68 \\
@@ -219,7 +310,7 @@ Small cylindrical + disk loss & 16,000 & 64 & 18.87 & 5.24 & 12.58 & 137.61 & 7.
 Large Cartesian & 12,117 & 64 & 13.79 & 5.07 & 12.55 & 137.70 & 15.48 \\
 \bottomrule
 \end{tabular}
-\note{These are the same historical weights as the corresponding test rows on page 2. The changed cohort explains why the reported FAD is different.}
+\note{These are the same historical weights as the corresponding full-test rows. The changed cohort explains why the reported FAD is different.}
 
 \subhead{What the validation curves added}
 A17 led SI-SDR at 64k crops (5.04 dB) and gave the best W\&B spectral error at 192k (0.969). A12 and A22 both reached about 6.07 dB in training validation at 192k. A02 had only 3.05 dB at 96k, then beat A01 at 192k on both logged metrics. An early SI-SDR ranking would have missed A02's improvement.
@@ -335,9 +426,17 @@ A29, raw sigma band attention & A38, width 256 & A39, width 320 & A40, width 256
 
 \textbf{Scheduler.} AdamW warmup for 1k updates to \(2\times10^{-4}\), hold through 32k, then cosine decay to \(10^{-5}\) by 48k. EMA 0.999.
 
-\textbf{Artifact experiment.} Add weight 0.05 on the log-magnitude error of the predicted clean endpoint \(A_t+(1-t)\hat v_A\), with a nonnegative amplitude and a soft log floor. Average the \(1\text{--}2\), \(2\text{--}4\), \(4\text{--}8\), and \(8\text{--}16\) kHz bands equally. This tests whether an explicit reconstruction term makes high harmonics cleaner. Compare with the same model trained on just the flow loss. Score the same 512 clips and report per-band logSpecMSE plus matched listening examples.
+\textbf{Artifact experiment.} For the high-band arms, estimate the clean endpoint magnitude as \(\hat A_1=\max(0,A_t+(1-t)\hat v_A)\). For each crop average the absolute log-magnitude residual separately in each band, using original frames only. Give the \(1\text{--}2\), \(2\text{--}4\), \(4\text{--}8\), and \(8\text{--}16\) kHz bands equal weight:
+\[
+  \mathcal L=\mathcal L_{\mathrm{flow}}+0.05\,
+  \underset{\mathrm{crops}}{\mathrm{mean}}\!
+  \left[\frac14\sum_{j=1}^{4}\underset{(f,k)\in D_j}{\mathrm{mean}}
+  \left|\log\!\left(1+\frac{\hat A_1}{0.03}\right)-
+        \log\!\left(1+\frac{|z_1|}{0.03}\right)\right|\right],
+\]
+where \(D_j\) contains the original time frames and frequency bins in band \(j\).
 
-\note{The preceding page reports A30--A40 at 24,000 updates. The released FlowDec test score appears on page 2.}
+\note{The preceding page reports A30--A40 at 24,000 updates. The full-test table includes the released FlowDec score.}
 
 \subhead{Final FlowDec-budget experiment}
 \begin{tabular}{@{}lrl@{}}
@@ -359,7 +458,7 @@ FlowDec postfilter, 800k updates & 51,200,000 & 28,444 hours \\
 \item Full-width NCSN++ with cylindrical disk loss and squared-magnitude phase weighting.
 \end{enumerate}
 
-Use 64 real crops per update on the same audited train split. The strict 75m training comparison uses the same rate mix in all four runs: 3.0, 4.5, 6.0, and 7.5 kbps. Score at 4.5 kbps, NFE 6, with the same held-out clips, NDAC baseline, and released FlowDec-75m EMA. FlowDec prepared 2,778 hours of pairs from music, speech, sounds, and mixtures. Here the data substitution is Jamendo, with the update and crop budget matched.
+Use 64 real crops per update on the same audited train split. All four final runs train at 4.5 kbps. Score at 4.5 kbps, NFE 6, with the same held-out clips, NDAC baseline, and released FlowDec-75m EMA. The released FlowDec-75m used multiple bitrates and 2,778 hours of prepared pairs from music, speech, sounds, and mixtures. The final local runs match its update and crop budget on Jamendo.
 
 \subhead{Score sources}
 \note{Full-test scores come from \nolinkurl{jamendo-all10-nfe6-v1} and \nolinkurl{jamendo-test-flowdec75m-vs-a12-nfe6}. Validation scores come from the 192k NFE sweep, the round-two review, and the 768k review. Scores are shown to two or three decimals. The budget columns use the scored-checkpoint export. Validation curves are summarized as milestones. Model definitions and flags follow the \texttt{flow\_bitrate} source. Paper numbers are from \href{https://arxiv.org/html/2503.01485v1}{Welker et al., FlowDec, ICLR 2025, Table 8}.}

@@ -429,6 +429,25 @@ def score(args, root, plan, records):
     print(f"Shard {args.shard}/{args.shards}: saved {written} new records", flush=True)
 
 
+def fad_against(clean_embeddings):
+    """Prepare the clean embedding statistics once for all candidate methods."""
+    clean = np.asarray(clean_embeddings, dtype=np.float64)
+    covariance = np.cov(clean, rowvar=False)
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    clean_root = (eigenvectors * np.sqrt(eigenvalues.clip(min=0))) @ eigenvectors.T
+    clean_mean = clean.mean(axis=0)
+
+    def fad(reconstructed_embeddings):
+        reconstructed = np.asarray(reconstructed_embeddings, dtype=np.float64)
+        covariance_recon = np.cov(reconstructed, rowvar=False)
+        product = clean_root @ covariance_recon @ clean_root
+        cross_trace = np.sqrt(np.linalg.eigvalsh((product + product.T) * 0.5).clip(min=0)).sum()
+        difference = clean_mean - reconstructed.mean(axis=0)
+        return float(max(0, difference @ difference + np.trace(covariance + covariance_recon) - 2 * cross_trace))
+
+    return fad
+
+
 def report(args, plan, records, directory):
     tracks, seeds = plan["tracks"], plan["seeds"]
     metric_names = METRICS + tuple(band_metric(low, high) for low, high in plan["protocol"].get("logspec_bands_hz", ()))
@@ -457,18 +476,7 @@ def report(args, plan, records, directory):
         print(f"Reports already exist in {directory}")
         return
 
-    clean = np.array([read_json(path)["embedding"] for _, path in groups[0][1]], dtype=np.float64)
-    covariance = np.cov(clean, rowvar=False)
-    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-    clean_root = (eigenvectors * np.sqrt(eigenvalues.clip(min=0))) @ eigenvectors.T
-    clean_mean = clean.mean(axis=0)
-
-    def fad(reconstructed):
-        covariance_recon = np.cov(reconstructed, rowvar=False)
-        product = clean_root @ covariance_recon @ clean_root
-        cross_trace = np.sqrt(np.linalg.eigvalsh((product + product.T) * 0.5).clip(min=0)).sum()
-        difference = clean_mean - reconstructed.mean(axis=0)
-        return float(max(0, difference @ difference + np.trace(covariance + covariance_recon) - 2 * cross_trace))
+    fad = fad_against([read_json(path)["embedding"] for _, path in groups[0][1]])
 
     summary, details = [], []
     for (model, weight), (label, jobs) in zip(methods, groups[1:]):
@@ -491,7 +499,7 @@ def report(args, plan, records, directory):
                 values = [result[metric] for result in results if result[metric] is not None]
                 if values:
                     paired[metric].append(float(np.mean(values)))
-        fad_by_seed = {str(seed): fad(np.asarray(vectors, dtype=np.float64)) for seed, vectors in by_seed.items()}
+        fad_by_seed = {str(seed): fad(vectors) for seed, vectors in by_seed.items()}
         row = dict(method=label, bitrate_kbps=4.5, nfe=nfe, tracks=len(tracks),
                    fad_x100=100 * float(np.mean(list(fad_by_seed.values()))))
         if blending:

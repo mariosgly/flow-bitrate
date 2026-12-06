@@ -211,7 +211,7 @@ class Postfilter(pl.LightningModule):
             else:
                 tau = noise_scale(self.codec.sigma, self.tau_multiplier)
                 weight = phase_weight(amplitude, tau) / self.phase_weight_mean
-            weight = F.pad(weight, (0, errors.shape[-1] - frames), value=1.0)
+            weight = F.pad(weight, (0, errors.shape[-1] - weight.shape[-1]), value=1.0)
             errors = torch.cat((errors[:, :1], errors[:, 1:] * weight), dim=1)
         errors = errors.mean((2, 3))
         if include_highband:
