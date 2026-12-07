@@ -28,6 +28,8 @@ elif [[ "$task" == jamendo-score ]]; then
 elif [[ "$task" == score-audio ]]; then
   export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
   exec python -m flow_bitrate.score_audio "$@"
+elif [[ "$task" == export-table-audio ]]; then
+  exec python -m flow_bitrate.export_table_audio "$@"
 elif [[ "$task" == postfilter-data ]]; then
   exec python scripts/make_postfilter_manifest.py --workers "${SLURM_CPUS_PER_TASK:-8}" "$@"
 elif [[ "$task" == libritts-extract ]]; then
