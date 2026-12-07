@@ -3,9 +3,9 @@
 #SBATCH --account=torch_pr_529_general
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=48G
-#SBATCH --time=04:00:00
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
 #SBATCH --output=/scratch/mg8253/flow-bitrate/logs/%x-%j.out
 #SBATCH --error=/scratch/mg8253/flow-bitrate/logs/%x-%j.err
 

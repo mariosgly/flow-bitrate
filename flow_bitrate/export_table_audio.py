@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+from itertools import groupby
+import os
 from pathlib import Path
 import random
 from shutil import copyfileobj
@@ -51,55 +53,70 @@ def write_wave(path, waveform):
         sf.write(handle.name, waveform[0, 0].numpy(), SAMPLE_RATE, format="WAV", subtype="FLOAT")
 
 
-@torch.inference_mode()
-def export(args, baseline, models, clips, rows):
-    out = args.output
-    for (_, original, student), row in zip(clips, rows):
+def prepare_clip(out, row, sources, codec, codebooks):
+    original, student = sources
+    ndac = out / row["ndac"]
+    with record_lock(ndac, blocking=True):
         for source, label in ((original, "original"), (student, "distilled")):
             destination = out / row[label]
             if not destination.is_file():
                 load_clip(source)
                 with source.open("rb") as audio, atomic_output(destination, mode="w+b") as handle:
                     copyfileobj(audio, handle)
+        if not ndac.is_file():
+            clean = load_clip(out / row["original"])
+            samples = clean.shape[-1]
+            _, codes = codec.encode(clean, samples)
+            coarse, _ = codec.coarse(codes, codebooks, samples)
+            write_wave(ndac, coarse)
+    return load_clip(ndac)
 
-    ndac_rows = [row for row in rows if not (out / row["ndac"]).is_file()]
-    if ndac_rows:
-        codec = FlowCodec(baseline["codec_dir"], load_backbone=False, configured_noise=True).eval()
-        if codec.identity["ndac"] != baseline["codec"]["ndac"]:
-            raise ValueError("Current NDAC weights differ from the scoring plans")
-        for row in tqdm(ndac_rows, desc="ndac", unit="clip"):
-            original = load_clip(out / row["original"])
-            samples = original.shape[-1]
-            _, codes = codec.encode(original, samples)
-            coarse, _ = codec.coarse(codes, baseline["protocol"]["codebooks"], samples)
-            write_wave(out / row["ndac"], coarse)
-        del codec
 
-    for label, method in models.items():
-        pending = [row for row in rows if not (out / row[label]).is_file()]
-        if not pending:
-            continue
-        checkpoint = args.score_root / "snapshots" / method["snapshot"]
-        if file_hash(checkpoint) != method["sha256"]:
-            raise ValueError(f"Checkpoint differs from the scored snapshot: {checkpoint}")
-        released = method.get("released_flowdec", False)
-        if released:
-            model = FlowCodec(baseline["codec_dir"], flow_checkpoint=checkpoint).eval()
-            identity = model.identity
-        else:
-            model = Postfilter.load_from_checkpoint(checkpoint, map_location="cpu").eval()
-            identity = model.codec.identity
-        if identity["ndac"] != baseline["codec"]["ndac"] or (not released and identity != baseline["codec"]):
-            raise ValueError(f"Codec assets differ from the scoring plan for {label}")
-        for row in tqdm(pending, desc=label, unit="clip"):
-            coarse = load_clip(out / row["ndac"])
-            seed = matched_seed("evaluation", row["track_id"], baseline["seeds"][0])
-            if released:
-                waveform = model.enhance(coarse, seed=seed, steps=3, solver="midpoint", matched_noise=True)
-            else:
-                waveform = model.enhance(coarse, 6, seed, "midpoint")
-            write_wave(out / row[label], waveform)
-        del model
+def load_decoder(root, baseline, method):
+    checkpoint = root / "snapshots" / method["snapshot"]
+    if file_hash(checkpoint) != method["sha256"]:
+        raise ValueError(f"Checkpoint differs from the scored snapshot: {checkpoint}")
+    if method.get("released_flowdec"):
+        model = codec = FlowCodec(baseline["codec_dir"], flow_checkpoint=checkpoint).eval()
+    else:
+        model = Postfilter.load_from_checkpoint(checkpoint, map_location="cpu").eval()
+        codec = model.codec
+    if (codec.identity["ndac"] != baseline["codec"]["ndac"]
+            or (codec is not model and codec.identity != baseline["codec"])):
+        raise ValueError(f"Codec assets differ from the scoring plan for {checkpoint}")
+    return model, codec
+
+
+@torch.inference_mode()
+def export(args, baseline, models, clips, rows):
+    out = args.output
+    sources = {track: (original, student) for track, original, student in clips}
+    jobs = [(label, row) for label in models for row in rows]
+    start = len(jobs) * args.shard // args.shards
+    stop = len(jobs) * (args.shard + 1) // args.shards
+    assigned = jobs[start:stop]
+    required = ("original", "ndac", "distilled")
+    pending = [(label, row) for label, row in assigned
+               if not all((out / row[key]).is_file() for key in (*required, label))]
+    with tqdm(total=len(assigned), initial=len(assigned) - len(pending),
+              desc=f"Shard {args.shard + 1}/{args.shards}", unit="clip/model") as progress:
+        for label, group in groupby(pending, key=lambda job: job[0]):
+            model, codec = load_decoder(args.score_root, baseline, models[label])
+            for _, row in group:
+                track = row["track_id"]
+                progress.set_postfix_str(f"{label} / track {track}")
+                coarse = prepare_clip(out, row, sources[track], codec, baseline["protocol"]["codebooks"])
+                destination = out / row[label]
+                with record_lock(destination, blocking=True):
+                    if not destination.is_file():
+                        seed = matched_seed("evaluation", track, baseline["seeds"][0])
+                        if models[label].get("released_flowdec"):
+                            waveform = model.enhance(coarse, seed=seed, steps=3, solver="midpoint", matched_noise=True)
+                        else:
+                            waveform = model.enhance(coarse, 6, seed, "midpoint")
+                        write_wave(destination, waveform)
+                progress.update()
+            del model, codec
 
 
 def main():
@@ -109,9 +126,16 @@ def main():
     parser.add_argument("--score-root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0, help="Seed for selecting tracks")
+    parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--shard", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", "0")))
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--status", action="store_true", help="Count saved WAVs across all shards")
+    actions.add_argument("--report", action="store_true", help="Write clips.csv once all WAVs are present")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count must be positive")
+    if not 0 <= args.shard < args.shards:
+        parser.error("Expected 0 <= --shard < --shards")
     baseline, test_ids, models = frozen_models(args.score_root)
     exports = {row["clip_id"]: row for row in load_manifest(args.student_manifest)}
     eligible = sorted(test_ids.intersection(exports))
@@ -133,19 +157,30 @@ def main():
                  for track, original, student in clips],
     )
     selection = args.output / "selection.json"
-    with record_lock(selection) as locked:
-        if not locked:
-            raise RuntimeError(f"Another export is running in {args.output}")
-        if selection.exists():
-            if read_json(selection) != provenance:
-                parser.error("This output directory contains a different selection or different source files")
-        else:
-            write_json(selection, provenance)
+    if not (args.status or args.report) and not selection.exists():
+        try:
+            write_json(selection, provenance, immutable=True)
+        except FileExistsError:
+            pass  # Another array task published the selection.
+    if selection.exists() and read_json(selection) != provenance:
+        parser.error("This output directory contains a different selection or different source files")
+
+    if not (args.status or args.report):
         export(args, baseline, models, clips, rows)
-        with atomic_output(args.output / "clips.csv") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
+
+    saved = [sum((args.output / row[label]).is_file() for label in labels) for row in rows]
+    complete = saved.count(len(labels))
+    print(f"{complete}/{len(rows)} complete tracks, {sum(saved)}/{len(rows) * len(labels)} WAVs saved")
+    if args.status:
+        return
+    if complete != len(rows):
+        if args.report or args.shards == 1:
+            raise SystemExit("The listening set is incomplete. Resubmit the export using the same output directory.")
+        return
+    with atomic_output(args.output / "clips.csv") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
     print(f"Exported {len(rows)} matched listening examples to {args.output}")
 
 

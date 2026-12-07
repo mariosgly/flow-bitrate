@@ -69,11 +69,12 @@ def write_json(path, data, immutable=False):
 
 
 @contextmanager
-def record_lock(path):
+def record_lock(path, *, blocking=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle, flags)
         except BlockingIOError:
             yield False
         else:
